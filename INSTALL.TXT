@@ -1,4 +1,4 @@
-Emu48/SDL V1.68.1 for macOS and Linux (unofficial SDL3 port)
+Emu48/SDL V1.68.2 for macOS and Linux (unofficial SDL3 port)
 ----------------------------------------------------------
 
 This is Emu48 V1.68 by Christoph Giesselink and Sebastien Carlier for macOS
