@@ -145,7 +145,8 @@ SDLNK.H
 
 SDLOS.C
 - new file, Win32 kernel subset on SDL3 and POSIX: threads, events,
-  timers, files, file mapping, serial ports (termios), INI files
+  timers, files, file mapping, serial ports (termios), INI files,
+  pending input discarded when a serial port opens
 
 SDLPORT.H
 - new file, Win32 API subset declarations for non Windows platforms

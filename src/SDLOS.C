@@ -728,6 +728,10 @@ static HANDLE OpenComm(LPCTSTR lpszDevice)
 	if ((nFd = open(lpszDevice,O_RDWR | O_NOCTTY | O_NONBLOCK)) < 0)
 		return INVALID_HANDLE_VALUE;
 
+	// a real UART loses the data received while it was off,
+	// ptys and many USB serial drivers keep it queued
+	tcflush(nFd,TCIFLUSH);
+
 	if ((p = (HANDLE_T *) NewHandle(H_COMM)) == NULL || pipe(p->u.c.nWake) != 0)
 	{
 		free(p);
