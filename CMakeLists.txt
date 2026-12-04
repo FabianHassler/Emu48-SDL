@@ -7,7 +7,7 @@ cmake_minimum_required(VERSION 3.16)
 project(Emu48 C)
 
 # version of Emu48/SDL: Emu48 version and number of the port release, tag v<version>
-set(EMU48SDL_VERSION 1.68.2)
+set(EMU48SDL_VERSION 1.68.3)
 set(EMU48SDL_URL https://github.com/FabianHassler/Emu48-SDL)
 
 find_package(SDL3 3.2 REQUIRED CONFIG)
