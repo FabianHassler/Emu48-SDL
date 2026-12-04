@@ -108,6 +108,9 @@ Settings are saved in `~/Library/Application Support/Emu48/Emu48.ini` (macOS) an
   (usually `dialout`).
 - The baud rates 1920, 3840, 7680 and 15360 work when the serial driver supports them
   (most USB serial adapters).
+- A pseudo terminal has no line timing of its own, so Emu48/SDL sends and receives on it at
+  the selected baud rate like on a real serial line. `Pace=0` (off) or `Pace=1` (also on
+  real devices) in section `[Serial]` of `Emu48.ini` overrides this.
 - There is no DDE interface (a Windows-only way for other programs to exchange objects with
   Emu48) and no CONVERT program.
 

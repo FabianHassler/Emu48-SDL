@@ -14,6 +14,9 @@
 #include "pch.h"
 #include "Emu48.h"
 #include <unistd.h>
+#include <errno.h>
+#include <ctype.h>
+#include <limits.h>
 #include <fcntl.h>
 #include <dirent.h>
 #include <fnmatch.h>
@@ -44,6 +47,15 @@ typedef struct
 			INT   nWake[2];					// pipe to wake up WaitCommEvent()
 			DWORD dwMask;					// events of SetCommMask()
 			BOOL  bRxChar;					// last event was EV_RXCHAR
+			BOOL  bClosing;					// port closes, abort a blocked write
+			BOOL  bTxAbort;					// PurgeComm(PURGE_TXABORT), abort a blocked write
+			BOOL  bPace;					// emulate the line timing (ptys)
+			Uint64 qwByteNs;				// time of one byte on the line
+			Uint64 qwTxFree;				// time the line is free for the next transmit byte
+			Uint64 qwRxLast;				// arrival time of the last queued receive byte
+			SDL_Mutex *pRxLock;				// receive queue lock
+			DWORD dwRxCnt;					// bytes in receive queue
+			BYTE  byRxQueue[64];			// receive queue of paced line
 		} c;
 		struct								// H_EVENT
 		{
@@ -98,6 +110,7 @@ BOOL CloseHandle(HANDLE hObject)
 		close(p->u.c.nFd);
 		close(p->u.c.nWake[0]);
 		close(p->u.c.nWake[1]);
+		SDL_DestroyMutex(p->u.c.pRxLock);
 		break;
 	case H_EVENT:
 		SDL_LockMutex(p->u.e.pMutex);
@@ -720,10 +733,20 @@ DWORD GetFullPathName(LPCTSTR lpFileName,DWORD nBufferLength,LPTSTR lpBuffer,LPT
 //#
 //################
 
+// pseudo terminal slave, it has no line timing of its own
+static BOOL IsPty(LPCTSTR lpszDevice)
+{
+	TCHAR szPath[PATH_MAX];
+
+	if (realpath(lpszDevice,szPath) == NULL) return FALSE;
+	return (strncmp(szPath,"/dev/ttys",9) == 0 && isdigit((BYTE) szPath[9]))
+		|| strncmp(szPath,"/dev/pts/",9) == 0;
+}
+
 static HANDLE OpenComm(LPCTSTR lpszDevice)
 {
 	HANDLE_T *p;
-	INT nFd;
+	INT nFd,nPace;
 
 	if ((nFd = open(lpszDevice,O_RDWR | O_NOCTTY | O_NONBLOCK)) < 0)
 		return INVALID_HANDLE_VALUE;
@@ -739,7 +762,19 @@ static HANDLE OpenComm(LPCTSTR lpszDevice)
 		return INVALID_HANDLE_VALUE;
 	}
 	p->u.c.nFd = nFd;
+	p->u.c.pRxLock = SDL_CreateMutex();
+
+	// line timing: -1 = only on ptys, 0 = off, 1 = on
+	nPace = ReadSettingsInt(_T("Serial"),_T("Pace"),-1);
+	p->u.c.bPace = (nPace < 0) ? IsPty(lpszDevice) : (nPace != 0);
 	return (HANDLE) p;
+}
+
+// start time of the next byte on a paced line, a small delay is caught up
+static Uint64 PaceStart(Uint64 qwNext,Uint64 qwByteNs)
+{
+	Uint64 qwNow = SDL_GetTicksNS();
+	return (qwNow > qwNext + qwByteNs) ? qwNow : qwNext;
 }
 
 // standard baudrate equal or below the given baudrate, used if the exact one is not supported
@@ -770,6 +805,11 @@ BOOL SetCommState(HANDLE hFile,const DCB *lpDCB)
 	cfsetospeed(&sTerm,GetSpeed(lpDCB->BaudRate));
 	if (tcsetattr(nFd,TCSANOW,&sTerm) != 0) return FALSE;
 	SetCommSpeed(nFd,lpDCB->BaudRate);		// exact baudrate if supported
+
+	// start bit, 8 data bits and the stop bits
+	if (lpDCB->BaudRate > 0)
+		((HANDLE_T *) hFile)->u.c.qwByteNs = (Uint64) ((lpDCB->StopBits == TWOSTOPBITS) ? 11 : 10)
+										   * SDL_NS_PER_SECOND / lpDCB->BaudRate;
 	return TRUE;
 }
 
@@ -778,6 +818,7 @@ BOOL SetCommMask(HANDLE hFile,DWORD dwEvtMask)
 	HANDLE_T *p = (HANDLE_T *) hFile;
 
 	p->u.c.dwMask = dwEvtMask;
+	if (dwEvtMask == 0) p->u.c.bClosing = TRUE;	// CommClose() clears the mask
 	write(p->u.c.nWake[1],"M",1);			// WaitCommEvent() returns
 	return TRUE;
 }
@@ -786,6 +827,7 @@ BOOL WaitCommEvent(HANDLE hFile,LPDWORD lpEvtMask,LPOVERLAPPED lpOverlapped)
 {
 	HANDLE_T *p = (HANDLE_T *) hFile;
 	struct pollfd sPoll[2];
+	INT nTimeout = -1;
 	CHAR cWake;
 
 	sPoll[0].fd = p->u.c.nWake[0];
@@ -797,12 +839,35 @@ BOOL WaitCommEvent(HANDLE hFile,LPDWORD lpEvtMask,LPOVERLAPPED lpOverlapped)
 	if (p->u.c.bRxChar) poll(sPoll,1,1);
 
 	*lpEvtMask = 0;
-	if (poll(sPoll,2,-1) > 0)
+
+	// paced line with queued bytes, EV_RXCHAR when the first one has arrived
+	if (p->u.c.bPace && (p->u.c.dwMask & EV_RXCHAR))
 	{
+		SDL_LockMutex(p->u.c.pRxLock);
+		if (p->u.c.dwRxCnt > 0)
+		{
+			Uint64 qwArrive = p->u.c.qwRxLast - (p->u.c.dwRxCnt - 1) * p->u.c.qwByteNs;
+			Uint64 qwNow = SDL_GetTicksNS();
+
+			sPoll[1].events = 0;			// queue first
+			nTimeout = (qwArrive > qwNow) ? (INT) SDL_NS_TO_MS(qwArrive - qwNow + SDL_NS_PER_MS - 1) : 0;
+		}
+		SDL_UnlockMutex(p->u.c.pRxLock);
+	}
+
+	switch (poll(sPoll,2,nTimeout))
+	{
+	case 0:									// first queued byte arrived
+		*lpEvtMask |= EV_RXCHAR;
+		break;
+	case -1:
+		break;
+	default:
 		if ((sPoll[0].revents & POLLIN) && read(p->u.c.nWake[0],&cWake,1) == 1 && cWake == 'T')
 			*lpEvtMask |= EV_TXEMPTY;
 		if (sPoll[1].revents & (POLLIN | POLLHUP))
 			*lpEvtMask |= EV_RXCHAR;
+		break;
 	}
 	*lpEvtMask &= p->u.c.dwMask;
 	p->u.c.bRxChar = (*lpEvtMask & EV_RXCHAR) != 0;
@@ -820,7 +885,10 @@ BOOL ClearCommError(HANDLE hFile,LPDWORD lpErrors,LPVOID lpStat)
 
 BOOL PurgeComm(HANDLE hFile,DWORD dwFlags)
 {
-	if (dwFlags & PURGE_TXCLEAR) tcflush(((HANDLE_T *) hFile)->u.c.nFd,TCOFLUSH);
+	HANDLE_T *p = (HANDLE_T *) hFile;
+
+	if (dwFlags & PURGE_TXABORT) p->u.c.bTxAbort = TRUE;
+	if (dwFlags & PURGE_TXCLEAR) tcflush(p->u.c.nFd,TCOFLUSH);
 	return TRUE;
 }
 
@@ -892,9 +960,54 @@ HANDLE CreateFile(LPCTSTR lpFileName,DWORD dwDesiredAccess,DWORD dwShareMode,LPS
 	UNREFERENCED_PARAMETER(hTemplateFile);
 }
 
+// paced line, queue the received bytes and return the ones arrived by now
+static DWORD ReadCommPaced(HANDLE_T *p,LPBYTE lpBuffer,DWORD dwSize)
+{
+	DWORD dwArrived = 0;
+
+	SDL_LockMutex(p->u.c.pRxLock);
+	if (p->u.c.dwRxCnt == 0)				// queue empty, get new bytes
+	{
+		ssize_t nRead = read(p->u.c.nFd,p->u.c.byRxQueue,sizeof(p->u.c.byRxQueue));
+		if (nRead > 0)
+		{
+			// the first byte arrives now, the next ones one byte time later each
+			p->u.c.dwRxCnt = (DWORD) nRead;
+			p->u.c.qwRxLast = PaceStart(p->u.c.qwRxLast + p->u.c.qwByteNs,p->u.c.qwByteNs)
+							+ (nRead - 1) * p->u.c.qwByteNs;
+		}
+	}
+	if (p->u.c.dwRxCnt > 0)
+	{
+		Uint64 qwArrive = p->u.c.qwRxLast - (p->u.c.dwRxCnt - 1) * p->u.c.qwByteNs;
+		Uint64 qwNow = SDL_GetTicksNS();
+
+		if (qwNow >= qwArrive)				// bytes arrived
+		{
+			dwArrived = (p->u.c.qwByteNs > 0) ? (DWORD) ((qwNow - qwArrive) / p->u.c.qwByteNs) + 1 : p->u.c.dwRxCnt;
+			dwArrived = SDL_min(dwArrived,SDL_min(p->u.c.dwRxCnt,dwSize));
+			memcpy(lpBuffer,p->u.c.byRxQueue,dwArrived);
+			p->u.c.dwRxCnt -= dwArrived;
+			memmove(p->u.c.byRxQueue,&p->u.c.byRxQueue[dwArrived],p->u.c.dwRxCnt);
+		}
+	}
+	SDL_UnlockMutex(p->u.c.pRxLock);
+	return dwArrived;
+}
+
 BOOL ReadFile(HANDLE hFile,LPVOID lpBuffer,DWORD nNumberOfBytesToRead,LPDWORD lpNumberOfBytesRead,LPOVERLAPPED lpOverlapped)
 {
-	ssize_t nRead = read(((HANDLE_T *) hFile)->u.f.nFd,lpBuffer,nNumberOfBytesToRead);
+	HANDLE_T *p = (HANDLE_T *) hFile;
+	ssize_t nRead;
+
+	if (p->eType == H_COMM && p->u.c.bPace)	// paced serial port
+	{
+		DWORD dwRead = ReadCommPaced(p,(LPBYTE) lpBuffer,nNumberOfBytesToRead);
+		if (lpNumberOfBytesRead) *lpNumberOfBytesRead = dwRead;
+		return TRUE;
+	}
+
+	nRead = read(p->u.f.nFd,lpBuffer,nNumberOfBytesToRead);
 	if (lpNumberOfBytesRead) *lpNumberOfBytesRead = (nRead > 0) ? (DWORD) nRead : 0;
 	return nRead >= 0;
 	UNREFERENCED_PARAMETER(lpOverlapped);
@@ -903,12 +1016,52 @@ BOOL ReadFile(HANDLE hFile,LPVOID lpBuffer,DWORD nNumberOfBytesToRead,LPDWORD lp
 BOOL WriteFile(HANDLE hFile,LPCVOID lpBuffer,DWORD nNumberOfBytesToWrite,LPDWORD lpNumberOfBytesWritten,LPOVERLAPPED lpOverlapped)
 {
 	HANDLE_T *p = (HANDLE_T *) hFile;
-	ssize_t nWritten = write(p->u.f.nFd,lpBuffer,nNumberOfBytesToWrite);
+	ssize_t nWritten;
 
 	if (p->eType == H_COMM)					// serial port
 	{
+		const BYTE *pbyData = (const BYTE *) lpBuffer;
+		DWORD dwLeft = nNumberOfBytesToWrite;
+
+		// write all bytes, a full device buffer blocks like the overlapped write on Windows
+		p->u.c.bTxAbort = FALSE;
+		nWritten = 0;
+		while (dwLeft > 0)
+		{
+			ssize_t n = write(p->u.c.nFd,pbyData,dwLeft);
+			if (n > 0)
+			{
+				pbyData += n;
+				dwLeft -= (DWORD) n;
+				nWritten += n;
+				continue;
+			}
+			if (n < 0 && errno == EINTR) continue;
+			if (n < 0 && errno == EAGAIN)	// buffer full, wait for space
+			{
+				struct pollfd sPoll = { p->u.c.nFd, POLLOUT, 0 };
+				if (p->u.c.bClosing || p->u.c.bTxAbort) break;
+				poll(&sPoll,1,100);			// check abort every 100 ms
+				continue;
+			}
+			if (nWritten == 0) nWritten = -1;
+			break;							// other side gone (EIO)
+		}
 		tcdrain(p->u.c.nFd);				// wait until data is sent
+
+		if (p->u.c.bPace && nWritten > 0)	// line time of the written bytes
+		{
+			Uint64 qwNow;
+
+			p->u.c.qwTxFree = PaceStart(p->u.c.qwTxFree,p->u.c.qwByteNs) + nWritten * p->u.c.qwByteNs;
+			if ((qwNow = SDL_GetTicksNS()) < p->u.c.qwTxFree)
+				SDL_DelayNS(p->u.c.qwTxFree - qwNow);
+		}
 		write(p->u.c.nWake[1],"T",1);		// EV_TXEMPTY
+	}
+	else
+	{
+		nWritten = write(p->u.f.nFd,lpBuffer,nNumberOfBytesToWrite);
 	}
 	if (lpNumberOfBytesWritten) *lpNumberOfBytesWritten = (nWritten > 0) ? (DWORD) nWritten : 0;
 	return nWritten >= 0;

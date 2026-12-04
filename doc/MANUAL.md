@@ -294,6 +294,11 @@ empty field means disabled. On Linux your user must be a member of the group own
 device, usually `dialout`. The baud rates 1920, 3840, 7680 and 15360 of the calculator work
 when the serial driver supports them (most USB serial adapters).
 
+A pseudo terminal has no line timing of its own: on it Emu48 sends and receives at the
+selected baud rate, like on a real serial line, and waits when the other side does not read.
+`Pace=0` in section `[Serial]` of `Emu48.ini` turns the timing off, `Pace=1` also uses it on
+real devices.
+
 ### Exit
 
 Quits the emulator. What happens with the state file is set in the Settings dialog. If the
