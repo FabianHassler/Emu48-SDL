@@ -11,6 +11,7 @@
 #include "Emu48.h"
 #include "Opcodes.h"
 #include "ops.h"
+#include "io.h"
 #include "color.h"
 #include "disrpl.h"
 #include "debugger.h"
@@ -3923,7 +3924,11 @@ static VOID OutTrace(VOID)
 				wsprintf(szSize, Chipset.P2Cfg2 ? _T("%05X") : _T("-----"),(Chipset.P2Size^0xFF)<<12);
 				wsprintf(szAddr, Chipset.P2Cfig ? _T("%05X") : _T("-----"),Chipset.P2Base<<12);
 			}
-			PrintTrace(_T(" NCE3=%s/%s\r\n"),szSize,szAddr);
+			PrintTrace(_T(" NCE3=%s/%s"),szSize,szAddr);
+
+			if (cCurrentRomType=='X')		// HP49G: LED bit maps the flash to NCE3
+				PrintTrace(_T(" LED=%d"),(Chipset.IORam[LCR] & LED) != 0);
+			PrintTrace(_T("\r\n"));
 		}
 
 		// disassemble line

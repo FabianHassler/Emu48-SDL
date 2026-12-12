@@ -129,7 +129,6 @@ Christoph has taken over these fixes in his own versions:
 
 Only in Emu48/SDL so far:
 
-- A key held while saving a state file stayed pressed after loading it.
 - Serial device names were cut after 16 characters, and a device not in the list was
   replaced by "disabled" when the settings were saved.
 
